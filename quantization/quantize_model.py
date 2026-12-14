@@ -9,10 +9,14 @@ What each file does:
     quantize_model.py  (this file) decides WHICH layers are quantized, and
                        applies those formats to them.
 
-We quantize the layers that do most of the computation: every Conv2d and
-ConvTranspose2d, including the first conv and the final 1x1 `segment`.
-You can keep any of them in floating point by giving its name (useful for a
-sensitivity analysis).
+We quantize the layers that do most of the computation: every Conv2d,
+ConvTranspose2d and Linear, including the first conv and the final 1x1
+`segment`. (Linear layers only exist in TransUNet, where they hold 81% of
+the parameters: the Transformer's attention projections and MLPs.) You can
+keep any of them in floating point by giving its name (useful for a
+sensitivity analysis). Normalization layers that are not folded (LayerNorm,
+GroupNorm, pre-activation BN), interpolation, softmax and the
+activation-by-activation products of self-attention stay in floating point.
 
 Weights: symmetric, with max calibration. This needs no data, because amax
 comes from the weights themselves. We use one scale per output channel, or
@@ -36,7 +40,7 @@ from quantization.bn_fold import fold_batchnorm
 from quantization.formats import QuantSpec, fake_quantize_spec, get_format
 from quantization.int8 import fake_quantize_, weight_axis
 
-QUANTIZABLE_TYPES = (nn.Conv2d, nn.ConvTranspose2d)
+QUANTIZABLE_TYPES = (nn.Conv2d, nn.ConvTranspose2d, nn.Linear)
 INT8_WEIGHTS = QuantSpec("int8", "channel")
 INT8_ACTIVATIONS = QuantSpec("int8", "tensor")
 
@@ -60,10 +64,11 @@ def check_layer_names(model: nn.Module, names) -> None:
 
 
 def reduction_axis(module: nn.Module) -> int:
-    """Return the input-channel axis of a convolution weight.
+    """Return the input-channel axis of a layer weight.
 
-    This is the axis that the convolution sums over: 1 for Conv2d
-    [C_out, C_in, kH, kW], and 0 for ConvTranspose2d [C_in, C_out, kH, kW]."""
+    This is the axis that the layer sums over: 1 for Conv2d
+    [C_out, C_in, kH, kW] and Linear [out, in], and 0 for ConvTranspose2d
+    [C_in, C_out, kH, kW]."""
     return 0 if isinstance(module, nn.ConvTranspose2d) else 1
 
 
@@ -99,7 +104,13 @@ def quantize_weights_(model: nn.Module, fp_layers=(), spec: QuantSpec = INT8_WEI
     return stats
 
 
-def _input_quantizer(spec: QuantSpec, amax: torch.Tensor | None, inplace: bool):
+def activation_channel_axis(module: nn.Module) -> int:
+    """Channel axis of a layer input: 1 for [N, C, H, W] (convolutions), -1 for
+    [..., features] (Linear, e.g. [N, tokens, features] in TransUNet)."""
+    return -1 if isinstance(module, nn.Linear) else 1
+
+
+def _input_quantizer(spec: QuantSpec, amax: torch.Tensor | None, inplace: bool, channel_axis: int = 1):
     """Return the function that we apply to a layer input.
 
     Per-tensor INT8 and INT4 can work in place, with no full-size temporary
@@ -113,8 +124,8 @@ def _input_quantizer(spec: QuantSpec, amax: torch.Tensor | None, inplace: bool):
         return lambda x: x.mul_(scale).round_().clamp_(-fmt.qmax, fmt.qmax).div_(scale)
     if spec.granularity == "tensor":
         return lambda x: fake_quantize_spec(x, spec, amax=amax)
-    # Dynamic blocks along the channel axis of the activation, which is [N, C, H, W].
-    return lambda x: fake_quantize_spec(x, spec, axis=1)
+    # Dynamic blocks along the channel axis of the activation.
+    return lambda x: fake_quantize_spec(x, spec, axis=channel_axis)
 
 
 def attach_input_quantizers(model: nn.Module, act_amax: dict | None, fp_layers=(), inplace: bool = True,
@@ -129,11 +140,15 @@ def attach_input_quantizers(model: nn.Module, act_amax: dict | None, fp_layers=(
 
     We use forward pre-hooks, so the model code does not change.
     With inplace=True we write over the input tensor, so we do not need a
-    full-size copy. This is safe in UNetModern, because no conv input is read
-    again later. (The skip connections are the DoubleConv outputs, and they
-    reach the decoder through copies made by torch.cat.)
+    full-size copy. That is only correct when no quantized input is read
+    again by another layer, so it is used only for models that declare
+    QUANT_INPLACE_SAFE = True (UNetModern). In the other architectures one
+    tensor feeds several layers (attention gates, nested nodes, residual
+    shortcuts), and writing over it would corrupt the later reads; they are
+    always quantized out of place.
     Returns the hook handles (call .remove() to take them off).
     """
+    inplace = inplace and getattr(model, "QUANT_INPLACE_SAFE", False)
     check_layer_names(model, fp_layers)
     if spec.granularity == "channel":
         raise ValueError("activations use per-tensor (static) or per-block (dynamic) scales")
@@ -149,7 +164,7 @@ def attach_input_quantizers(model: nn.Module, act_amax: dict | None, fp_layers=(
         amax = None
         if spec.granularity == "tensor":
             amax = torch.tensor(float(act_amax[name]), device=module.weight.device)
-        quantizer = _input_quantizer(spec, amax, inplace)
+        quantizer = _input_quantizer(spec, amax, inplace, activation_channel_axis(module))
 
         def hook(_module, args, quantizer=quantizer):
             return (quantizer(args[0]),) + tuple(args[1:])

@@ -7,8 +7,9 @@ we keep; bigger values are cut to amax) only once, using typical TRAINING
 images, and we save the result to a JSON file. Later, test.py reads that file
 (--calib-file) and chooses one method from it (--act-calib).
 
-What we watch: the INPUT of every Conv2d and ConvTranspose2d in the FP32
-model after BatchNorm folding. The weights are not quantized here, just like
+What we watch: the INPUT of every Conv2d, ConvTranspose2d and Linear in the
+FP32 model after BatchNorm folding (any architecture of models/; it is read
+from the checkpoint). The weights are not quantized here, just like
 in TensorRT and pytorch-quantization. Each layer gets one amax, because
 activations are quantized per tensor.
 
@@ -42,9 +43,10 @@ import torch
 from torch.utils.data import DataLoader, Subset
 
 from data.data_loading import BasicDataset
+from data.registry import DATASET_NAMES, input_channels
 from data.splits import get_split_indices
 from data.transforms import PairTransformDataset
-from models.unet_modern import UNetModern
+from models import MODEL_NAMES, build_model, model_from_checkpoint_args
 from quantization.bn_fold import fold_batchnorm
 from quantization.int8 import QMAX
 from quantization.quantize_model import quantizable_layers
@@ -189,9 +191,12 @@ def run_pass(model, loader, device):
 
 def main():
     parser = argparse.ArgumentParser(description="Calibrate INT8 activation ranges on training samples.")
-    parser.add_argument("--dataset", required=True, choices=["Carvana", "ISBI", "ISIC"])
+    parser.add_argument("--dataset", required=True, choices=DATASET_NAMES)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--base-channels", type=int, default=64)
+    parser.add_argument("--model", choices=MODEL_NAMES, default=None,
+                        help="Architecture of the checkpoint (default: the one stored in it, else modern).")
+    parser.add_argument("--base-channels", type=int, default=None,
+                        help="Base channels of the checkpoint (default: the value stored in it, else 64).")
     parser.add_argument("--samples", type=int, default=128, help="Training images used for calibration.")
     parser.add_argument("--bins", type=int, default=2048, help="Histogram bins (TensorRT uses 2048).")
     parser.add_argument("--seed", type=int, default=42, help="Seed that picks the calibration images.")
@@ -205,10 +210,10 @@ def main():
 
     checkpoint = load_checkpoint(args.checkpoint, device)
     train_args = checkpoint.get("args", {})
-    model = UNetModern(
-        n_classes=1, n_channels=1 if args.dataset == "ISBI" else 3,
-        base_channels=args.base_channels, batch_norm=True,
-    ).to(device)
+    args.model, args.base_channels = model_from_checkpoint_args(train_args, args.model, args.base_channels)
+    deep_supervision = train_args.get("deep_supervision", False)  # UNet++ with four heads
+    model = build_model(args.model, input_channels(args.dataset), args.base_channels, deep_supervision).to(device)
+    print(f"Model: {args.model} (base channels {args.base_channels})")
     model.load_state_dict(checkpoint["model_state_dict"])
     model = fold_batchnorm(model.eval())
 
@@ -229,7 +234,7 @@ def main():
         handle.remove()
 
     layers = {}
-    print(f"\n{'layer':20s} {'min':>8s} {'max':>9s} " + " ".join(f"{'p' + str(p):>9s}" for p in PERCENTILES) + f" {'entropy':>9s} {'ent-nz':>9s} {'zeros':>6s}")
+    print(f"\n{'layer':28s} {'min':>8s} {'max':>9s} " + " ".join(f"{'p' + str(p):>9s}" for p in PERCENTILES) + f" {'entropy':>9s} {'ent-nz':>9s} {'zeros':>6s}")
     for name, observer in observers.items():
         edges = np.linspace(0.0, observer.amax, args.bins + 1)
         hist = observer.hist.numpy()
@@ -245,7 +250,7 @@ def main():
             "amax": amax,
             "histogram": hist.tolist(),
         }
-        print(f"{name:20s} {observer.min:8.3f} {observer.amax:9.3f} "
+        print(f"{name:28s} {observer.min:8.3f} {observer.amax:9.3f} "
               + " ".join(f"{amax[f'percentile-{p:g}']:9.3f}" for p in PERCENTILES)
               + f" {amax['entropy']:9.3f} {amax['entropy-skip-zeros']:9.3f}"
               + f" {layers[name]['zero_fraction']:6.2f}")
@@ -257,6 +262,7 @@ def main():
             "timestamp": datetime.now().isoformat(timespec="seconds"),
             "dataset": args.dataset,
             "checkpoint": str(args.checkpoint),
+            "model_name": args.model,
             "base_channels": args.base_channels,
             "source": "train split",
             "split": split,

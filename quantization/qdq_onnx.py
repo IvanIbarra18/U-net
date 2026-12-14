@@ -7,11 +7,16 @@ written into the graph:
 
     weights      stored as INT8 initializers with one scale per output
                  channel, followed by DequantizeLinear (axis 0 for Conv,
-                 axis 1 for ConvTranspose). The ONNX file really holds int8
-                 weights.
+                 axis 1 for ConvTranspose and for the MatMul of a Linear
+                 layer, whose weight is stored as [in, out]). The ONNX file
+                 really holds int8 weights.
     activations  a Q node and then a DQ node on the input of every quantized
-                 Conv and ConvTranspose. They are per tensor, with
-                 scale = amax / 127, and amax comes from calibrate.py.
+                 Conv, ConvTranspose and Linear MatMul. They are per tensor,
+                 with scale = amax / 127, and amax comes from calibrate.py.
+
+Only a MatMul with a weight initializer is a Linear layer (TransUNet). The
+two MatMuls inside attention (Q K^T and the product with V) multiply two
+activations; they stay in floating point, as in the simulation.
 
 The ONNX scale rule is x_q = saturate(round(x / scale)) and
 x_hat = x_q * scale, so scale = amax / 127. (int8.py uses the inverse,
@@ -67,7 +72,7 @@ from quantization.export_onnx import sha256
 from quantization.formats import get_format, round_to_format
 from quantization.int8 import QMAX, compute_amax, compute_scale, quantize
 
-QUANTIZED_OPS = ("Conv", "ConvTranspose")
+QUANTIZED_OPS = ("Conv", "ConvTranspose", "MatMul")
 # ExportableUNet wraps the U-Net under the name `model`. In depth2space mode,
 # the 1x1 convs that replace the ConvTranspose layers are stored in `up_1x1`.
 WEIGHT_PREFIXES = ("model.", "up_1x1.")
@@ -99,7 +104,21 @@ def layer_name(weight_name: str) -> str:
         if weight_name.startswith(prefix):
             weight_name = weight_name[len(prefix):]
             break
-    return weight_name.removesuffix(".weight")
+    # ExportConvTranspose (export_onnx.py) stores the 1x1 conv that replaces
+    # the ConvTranspose `<layer>` as `<layer>.depth2space`, and ExportLinear
+    # stores the transposed weight of the Linear `<layer>` as `<layer>.weight_t`.
+    return weight_name.removesuffix(".weight_t").removesuffix(".weight").removesuffix(".depth2space")
+
+
+def is_quantized_node(node, initializers) -> bool:
+    """Conv, ConvTranspose, or a MatMul whose second input is a weight (a Linear layer)."""
+    return node.op_type in QUANTIZED_OPS and len(node.input) > 1 and node.input[1] in initializers
+
+
+def onnx_weight_axis(op_type: str) -> int:
+    """Output-channel axis of the weight: Conv [out, in, k, k] -> 0;
+    ConvTranspose [in, out, k, k] and MatMul [in, out] -> 1."""
+    return 0 if op_type == "Conv" else 1
 
 
 def onnx_scale(amax: np.ndarray, qmax: float = QMAX) -> np.ndarray:
@@ -138,7 +157,7 @@ def quantize_onnx(fp32_path: Path, output_path: Path, act_amax: dict | None = No
     model = onnx.load(str(fp32_path))
     graph = model.graph
     initializers = {init.name: init for init in graph.initializer}
-    conv_layers = [layer_name(n.input[1]) for n in graph.node if n.op_type in QUANTIZED_OPS]
+    conv_layers = [layer_name(n.input[1]) for n in graph.node if is_quantized_node(n, initializers)]
     unknown = set(fp_layers) - set(conv_layers)
     if unknown:
         raise ValueError(f"Unknown layers {sorted(unknown)}. Valid names: {conv_layers}")
@@ -149,7 +168,7 @@ def quantize_onnx(fp32_path: Path, output_path: Path, act_amax: dict | None = No
 
     new_nodes, report, removed = [], [], []
     for node in graph.node:
-        if node.op_type not in QUANTIZED_OPS or layer_name(node.input[1]) in fp_layers:
+        if not is_quantized_node(node, initializers) or layer_name(node.input[1]) in fp_layers:
             new_nodes.append(node)
             continue
         layer = layer_name(node.input[1])
@@ -176,7 +195,7 @@ def quantize_onnx(fp32_path: Path, output_path: Path, act_amax: dict | None = No
         # Weights: an INT8 initializer with one scale per output channel, then DequantizeLinear.
         weight_name = node.input[1]
         weight = torch.from_numpy(numpy_helper.to_array(initializers[weight_name]).copy())
-        axis = 1 if node.op_type == "ConvTranspose" else 0
+        axis = onnx_weight_axis(node.op_type)
         amax = compute_amax(weight, axis=axis)
         scale = onnx_scale(amax.flatten().numpy(), qmax)
         weight_q = quantize_weight(weight, amax, fmt)

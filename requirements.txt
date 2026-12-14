@@ -1,0 +1,16 @@
+numpy
+Pillow
+tqdm
+prefetch-generator
+scikit-learn
+torchvision
+tensorboard
+matplotlib
+onnx
+onnxscript
+ml_dtypes
+psutil
+nvidia-ml-py
+
+# Optional: install a TensorRT build compatible with your CUDA/GPU environment.
+# tensorrt

@@ -65,7 +65,7 @@ def add_arguments(parser) -> None:
     parser.add_argument("--act-format", type=str.upper, choices=ACT_FORMATS, default=None,
                         help="Activation format when different from --quant (e.g. --quant INT4 --act-format INT8 = W4A8).")
     parser.add_argument("--fp-layers", type=lambda value: [name for name in value.split(",") if name], default=[],
-                        help="Comma-separated Conv/ConvTranspose layer names kept in floating point (e.g. enc1.block.0,segment).")
+                        help="Comma-separated Conv/ConvTranspose/Linear layer names kept in floating point (e.g. enc1.block.0,segment).")
 
 
 def validate(args, parser) -> None:

@@ -33,3 +33,6 @@ ENV/
 *.sublime*
 
 datasets.zip
+
+# Downloaded pretrained weights (e.g. TransUNet R50+ViT-B_16.npz)
+/pretrained/
