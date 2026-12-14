@@ -58,3 +58,27 @@ class DiceBCELoss(nn.Module):
             return total_loss, components
 
         return total_loss
+
+
+class DeepSupervisionLoss(nn.Module):
+    """Mean of `criterion` over several outputs, each compared with the mask.
+
+    Deep supervision as in the UNet++ paper (Zhou et al., 2018, Sec. 3.2):
+    the BCE + Dice loss is added to each segmentation head, so every head is
+    trained to be a segmentation on its own (which is what allows pruning,
+    "fast mode"). The paper does not give weights between the heads; we use
+    the mean, which keeps the loss on the scale of a single-output model.
+    """
+
+    def __init__(self, criterion: nn.Module):
+        super().__init__()
+        self.criterion = criterion
+
+    def forward(self, outputs, target, return_components=False):
+        results = [self.criterion(output, target, return_components=return_components) for output in outputs]
+        if not return_components:
+            return torch.stack(results).mean()
+
+        losses, components = zip(*results)
+        averaged = {name: torch.stack([c[name] for c in components]).mean() for name in components[0]}
+        return torch.stack(losses).mean(), averaged

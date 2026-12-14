@@ -1,8 +1,11 @@
-"""Export the FP32 U-Net (usually BN-folded) to ONNX with dynamic height and width.
+"""Export an FP32 model of models/ (usually BN-folded) to ONNX with dynamic height and width.
 
 Every TensorRT engine starts from this ONNX file: first the FP32 reference,
 then INT8, FP8 and the other formats with Q/DQ nodes. So the file must compute
-exactly the same thing as UNetModern, for every image size.
+exactly the same thing as the PyTorch model, for every image size. UNetModern
+is exported through ExportableUNet; every other architecture through a copy
+in which the modules below are replaced by exact export-time stand-ins
+(exportable()). The checkpoint's weights never change.
 
 The ConvTranspose2d problem
 ---------------------------
@@ -33,12 +36,30 @@ outputs the 4 taps as channels, followed by DepthToSpace. TensorRT 11.4 has
 FP8 Conv kernels, but it runs an FP8 ConvTranspose in FP32 (verified on the
 RTX 5080).
 
+The GroupNorm problem (TransUNet)
+---------------------------------
+The exporter writes nn.GroupNorm as Reshape(N, G, -1) -> InstanceNormalization
+-> Reshape -> scale and shift. TensorRT 11.5 computes this wrongly when the
+GroupNorm follows a stride-2 convolution and H, W are dynamic (errors of the
+size of the output; stride-1 convolutions are fine). ExportGroupNorm writes
+the same normalization with explicit mean and variance (ReduceMean, Sub, Mul,
+Sqrt), which TensorRT computes exactly. It is also used only for export.
+
+Linear layers (TransUNet)
+-------------------------
+The exporter writes nn.Linear as MatMul with a transposed copy of the weight
+under an anonymous name (val_123), so qdq_onnx.py could not tell which layer
+it belongs to. ExportLinear stores that transposed weight [in, out] as the
+parameter "<layer>.weight_t" and computes x @ weight_t + bias, the same
+numbers as F.linear.
+
 Usage (from the repository root):
     python -m quantization.export_onnx --dataset Carvana \
         --checkpoint checkpoints/best_CarvanaBaseline.pth
 """
 
 import argparse
+import copy
 import hashlib
 import json
 from datetime import datetime
@@ -48,6 +69,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from data.registry import DATASET_NAMES, input_channels
+from models import MODEL_NAMES, build_model, model_from_checkpoint_args
+from models.unet_classic import UNetClassic
 from models.unet_modern import UNetModern
 from quantization.bn_fold import fold_batchnorm
 from quantization.env_report import environment_info
@@ -166,13 +190,122 @@ class ExportableUNet(nn.Module):
         return m.segment(d1)
 
 
+class ExportConvTranspose(nn.Module):
+    """Export-time stand-in for a ConvTranspose2d (kernel == stride) that the
+    model calls as up(x, output_size=skip.size()).
+
+    It computes the same thing with the exact rewrites above: ConvTranspose
+    without output_padding + Pad + Add (upsample="convtranspose"), or 1x1 Conv
+    + DepthToSpace + Pad + Add (upsample="depth2space", for FP8). It reuses
+    the layer's weights, so the parameter names stay "<layer>.weight" and
+    "<layer>.bias"; in depth2space mode the 1x1 conv is "<layer>.depth2space".
+    Used for every architecture except UNetModern, which has ExportableUNet.
+    """
+
+    def __init__(self, up: nn.ConvTranspose2d, upsample: str = "convtranspose"):
+        super().__init__()
+        check_upsampler(up)
+        self.stride = up.stride
+        self.bias = up.bias
+        if upsample == "depth2space":
+            weight = depth2space_weight(up)
+            self.depth2space = nn.Conv2d(weight.shape[1], weight.shape[0], kernel_size=1, bias=False).to(weight.device)
+            self.depth2space.weight.data.copy_(weight)
+        else:
+            self.weight = up.weight
+
+    def forward(self, x: torch.Tensor, output_size=None) -> torch.Tensor:
+        if hasattr(self, "depth2space"):
+            y = F.pixel_shuffle(self.depth2space(x), self.stride[0])
+        else:
+            y = F.conv_transpose2d(x, self.weight, None, stride=self.stride)
+        if output_size is not None:
+            y = F.pad(y, (0, output_size[-1] - y.shape[-1], 0, output_size[-2] - y.shape[-2]))
+        if self.bias is not None:
+            y = y + self.bias.view(1, -1, 1, 1)
+        return y
+
+
+class ExportGroupNorm(nn.Module):
+    """Export-time stand-in for nn.GroupNorm: the same formula with explicit
+    mean and (biased) variance, instead of the InstanceNormalization that the
+    exporter writes (see "The GroupNorm problem" above). It reuses the
+    layer's weight and bias, so the parameter names do not change."""
+
+    def __init__(self, gn: nn.GroupNorm):
+        super().__init__()
+        self.num_groups = gn.num_groups
+        self.eps = gn.eps
+        self.weight = gn.weight
+        self.bias = gn.bias
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        n, c, h, w = x.shape
+        groups = x.reshape(n, self.num_groups, -1)
+        mean = groups.mean(dim=-1, keepdim=True)
+        centered = groups - mean
+        var = (centered * centered).mean(dim=-1, keepdim=True)
+        y = (centered / torch.sqrt(var + self.eps)).reshape(n, c, h, w)
+        if self.weight is not None:
+            y = y * self.weight.view(1, -1, 1, 1) + self.bias.view(1, -1, 1, 1)
+        return y
+
+
+class ExportLinear(nn.Module):
+    """Export-time stand-in for nn.Linear: x @ weight_t + bias, where weight_t
+    is the layer's weight transposed to [in_features, out_features] and named
+    "<layer>.weight_t" in the ONNX file (see "Linear layers" above)."""
+
+    def __init__(self, linear: nn.Linear):
+        super().__init__()
+        self.weight_t = nn.Parameter(linear.weight.detach().t().contiguous(), requires_grad=False)
+        self.bias = linear.bias
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = torch.matmul(x, self.weight_t)
+        return y + self.bias if self.bias is not None else y
+
+
+def _replace_modules(model: nn.Module, kind: type, make) -> None:
+    targets = [(name, m) for name, m in model.named_modules() if type(m) is kind]
+    for name, module in targets:
+        parent_name, _, child = name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+        setattr(parent, child, make(module))
+
+
+def exportable(model: nn.Module, upsample: str = "convtranspose") -> nn.Module:
+    """Return a module that computes `model` and can be exported with dynamic H and W.
+
+    UNetModern: ExportableUNet (the wrapper the existing TensorRT results use).
+    Other models: a copy where every ConvTranspose2d is an ExportConvTranspose,
+    every GroupNorm an ExportGroupNorm and every Linear an ExportLinear.
+    Attention U-Net, Residual U-Net and TransUNet upsample by interpolation,
+    so they have no ConvTranspose2d.
+    """
+    if upsample not in UPSAMPLE_MODES:
+        raise ValueError(f"upsample must be one of {UPSAMPLE_MODES}")
+    if isinstance(model, UNetModern):
+        return ExportableUNet(model, upsample)
+    if isinstance(model, UNetClassic):
+        raise NotImplementedError(
+            "The classic U-Net (valid convolutions + center crop) cannot be exported with dynamic H and W: "
+            "its crop sizes depend on the input size in a way torch.export cannot keep symbolic.")
+    model = copy.deepcopy(model)
+    _replace_modules(model, nn.ConvTranspose2d, lambda up: ExportConvTranspose(up, upsample))
+    _replace_modules(model, nn.GroupNorm, ExportGroupNorm)
+    _replace_modules(model, nn.Linear, ExportLinear)
+    return model
+
+
 def export_onnx(model: nn.Module, path: Path, n_channels: int, opset: int = OPSET, upsample: str = "convtranspose") -> Path:
-    """Wrap `model` in ExportableUNet and export it with dynamic H and W."""
-    wrapper = ExportableUNet(model, upsample).eval()
+    """Export `model` (any architecture of models/) with dynamic H and W."""
+    wrapper = exportable(model, upsample).eval()
     device = next(model.parameters()).device
     example = torch.rand(1, n_channels, 97, 131, device=device)  # we use odd sizes on purpose
-    height = torch.export.Dim("height", min=MIN_SIZE, max=MAX_SIZE)
-    width = torch.export.Dim("width", min=MIN_SIZE, max=MAX_SIZE)
+    min_size = getattr(model, "MIN_INPUT_SIZE", MIN_SIZE)
+    height = torch.export.Dim("height", min=min_size, max=MAX_SIZE)
+    width = torch.export.Dim("width", min=min_size, max=MAX_SIZE)
     path.parent.mkdir(parents=True, exist_ok=True)
     with torch.no_grad():
         torch.onnx.export(
@@ -197,9 +330,12 @@ def sha256(path: Path) -> str:
 
 def main():
     parser = argparse.ArgumentParser(description="Export the FP32 U-Net to ONNX (dynamic H, W).")
-    parser.add_argument("--dataset", required=True, choices=["Carvana", "ISBI", "ISIC"])
+    parser.add_argument("--dataset", required=True, choices=DATASET_NAMES)
     parser.add_argument("--checkpoint", type=Path, required=True)
-    parser.add_argument("--base-channels", type=int, default=64)
+    parser.add_argument("--model", choices=MODEL_NAMES, default=None,
+                        help="Architecture of the checkpoint (default: the one stored in it, else modern).")
+    parser.add_argument("--base-channels", type=int, default=None,
+                        help="Base channels of the checkpoint (default: the value stored in it, else 64).")
     parser.add_argument("--keep-bn", action="store_true", help="Export BatchNorm instead of folding it.")
     parser.add_argument("--opset", type=int, default=OPSET)
     parser.add_argument("--upsample", choices=UPSAMPLE_MODES, default="convtranspose",
@@ -210,8 +346,10 @@ def main():
 
     # We export on the CPU. The graph and the FP32 weights are the same on any device.
     checkpoint = load_checkpoint(args.checkpoint, torch.device("cpu"))
-    n_channels = 1 if args.dataset == "ISBI" else 3
-    model = UNetModern(n_classes=1, n_channels=n_channels, base_channels=args.base_channels, batch_norm=True)
+    args.model, args.base_channels = model_from_checkpoint_args(checkpoint.get("args", {}), args.model, args.base_channels)
+    n_channels = input_channels(args.dataset)
+    deep_supervision = checkpoint.get("args", {}).get("deep_supervision", False)  # UNet++ with four heads
+    model = build_model(args.model, n_channels, args.base_channels, deep_supervision)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
     if not args.keep_bn:
@@ -228,11 +366,13 @@ def main():
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "dataset": args.dataset,
         "checkpoint": str(args.checkpoint),
+        "model_name": args.model,
         "base_channels": args.base_channels,
         "bn_folded": not args.keep_bn,
         "precision": "fp32",
         "opset": args.opset,
-        "dynamic_shapes": {"height": [MIN_SIZE, MAX_SIZE], "width": [MIN_SIZE, MAX_SIZE]},
+        "dynamic_shapes": {"height": [getattr(model, "MIN_INPUT_SIZE", MIN_SIZE), MAX_SIZE],
+                           "width": [getattr(model, "MIN_INPUT_SIZE", MIN_SIZE), MAX_SIZE]},
         "upsample": args.upsample,
         "convtranspose_rewrite": (
             "pad(conv_transpose(x, w), skip size) + bias" if args.upsample == "convtranspose"

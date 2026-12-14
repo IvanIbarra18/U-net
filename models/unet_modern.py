@@ -41,6 +41,13 @@ class UNetModern(nn.Module):
     Designed for binary segmentation with logits as output.
     """
 
+    # quantization/quantize_model.py may fake-quantize conv inputs in place
+    # (no full-size copy) only if no conv input is read again afterwards. Here
+    # that holds: the skip connections are DoubleConv outputs, which reach the
+    # decoder through copies made by torch.cat. Models without this flag are
+    # quantized out of place.
+    QUANT_INPLACE_SAFE = True
+
     def __init__(self,n_classes: int = 1,n_channels: int = 3,base_channels: int = 64,batch_norm: bool = True,) -> None:
         super().__init__()
 

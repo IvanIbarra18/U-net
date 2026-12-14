@@ -12,15 +12,15 @@ from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
 from data.data_loading import BasicDataset
+from data.registry import DATASET_NAMES, input_channels
 from data.splits import get_split_indices
 from data.transforms import PairTransformDataset
-from models.unet_classic import UNetClassic
-from models.unet_modern import UNetModern
 from quantization import modes as quant_modes
 from quantization.bn_fold import fold_batchnorm
 from quantization.env_report import environment_info
 from quantization.quantize_model import prepare_quantized_model
 from utilis.checkpoint import load_checkpoint
+from models import FIXED_WIDTH_MODELS, MODEL_NAMES, build_model, model_from_checkpoint_args
 from utilis.evaluation import describe_precision, image_sizes, split_arg
 from utilis.loss import DiceBCELoss
 from utilis.metrics import dice_score
@@ -44,13 +44,13 @@ CAST_DTYPES = {"FP16": torch.float16, "BF16": torch.bfloat16}
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Evaluate a trained U-Net segmentation model.")
-    parser.add_argument("--dataset",required=True,choices=["Carvana", "ISBI", "ISIC"],)
+    parser.add_argument("--dataset",required=True,choices=DATASET_NAMES,)
     parser.add_argument("--checkpoint",type=Path,required=True,help="Path to the trained model checkpoint.",)
     parser.add_argument("--split",type=split_arg,default=None,metavar="{0-4,full}",help=("0-4: evaluate valid_N.txt of that split. ""full: evaluate every sample of the held-out datasets/test_<dataset>/ folder. ""If omitted, use the same seeded random split as train.py."),)
     parser.add_argument("--seed",type=int,default=None,help="Seed of the random split (default: the checkpoint's training seed, else 42).",)
     parser.add_argument("--validation","-v",type=float,default=None,help="Validation percentage of the random split (default: the checkpoint's value, else 10).",)
-    parser.add_argument("--model",choices=["modern", "classic"],default="modern",help="Architecture used to train the checkpoint.",)
-    parser.add_argument("--base-channels",type=int,default=64,help="Base channel count used by the selected U-Net (default: 64).",)
+    parser.add_argument("--model",choices=MODEL_NAMES,default=None,help="Architecture of the checkpoint (default: the one stored in the checkpoint, else modern).",)
+    parser.add_argument("--base-channels",type=int,default=None,help="Base channel count of the checkpoint (default: the value stored in the checkpoint, else 64).",)
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--num-workers",type=int,default=min(4, os.cpu_count() or 1),help="DataLoader worker processes (default: min(4, CPU count)).",)
     parser.add_argument("--precision",type=str.upper,choices=["FP32", "FP16", "BF16"],default="FP32",help="Autocast (mixed precision) for inference; weights stay in their original dtype.",)
@@ -69,8 +69,10 @@ def parse_args():
 
     if args.batch_size < 1:
         parser.error("--batch-size must be positive")
-    if args.base_channels < 1:
+    if args.base_channels is not None and args.base_channels < 1:
         parser.error("--base-channels must be positive")
+    if args.model in FIXED_WIDTH_MODELS and args.base_channels not in (None, 64):
+        parser.error(f"--base-channels does not apply to --model {args.model} (fixed width).")
     if args.num_workers < 0:
         parser.error("--num-workers cannot be negative")
     if args.validation is not None and not 0 < args.validation < 100:
@@ -83,8 +85,6 @@ def parse_args():
         parser.error("--quant is simulated in FP32; do not combine it with --cast or --precision.")
     quant_modes.validate(args, parser)
     if args.backend == "tensorrt":
-        if args.model != "modern":
-            parser.error("--backend tensorrt is implemented for --model modern only.")
         if args.cast is not None or args.precision != "FP32" or args.fold_bn:
             parser.error("--backend tensorrt: the precision comes from the ONNX graph (FP32, or Q/DQ with --quant); "
                          "do not use --cast, --precision or --fold-bn (BN is always folded in the export).")
@@ -132,6 +132,9 @@ def main():
     else:
         state_dict = checkpoint
         train_args = {}
+
+    # Architecture: from the command line, else from the checkpoint's training args.
+    args.model, args.base_channels = model_from_checkpoint_args(train_args, args.model, args.base_channels)
 
     # Reproduce the training split: unless overridden, use the checkpoint's
     # seed and validation percentage, falling back to train.py's defaults.
@@ -209,25 +212,21 @@ def main():
 
     dataloader = DataLoader(dataset, **loader_options)
 
-    input_channels = 1 if args.dataset == "ISBI" else 3
+    n_input_channels = input_channels(args.dataset)
 
-    if args.model == "classic":
-        model = UNetClassic(
-            1,
-            n_channels=input_channels,
-            base_channels=args.base_channels,
-        ).to(model_device)
-    else:
-        model = UNetModern(
-            n_classes=1,
-            n_channels=input_channels,
-            base_channels=args.base_channels,
-            batch_norm=True,
-        ).to(model_device)
+    # A UNet++ trained with --deep-supervision has four heads (averaged output).
+    deep_supervision = train_args.get("deep_supervision", False)
+    model = build_model(args.model, n_input_channels, args.base_channels, deep_supervision).to(model_device)
 
     # Load the FP32 weights first, then convert the model if requested.
     model.load_state_dict(state_dict)
     total_params = sum(parameter.numel() for parameter in model.parameters())
+    if args.backend == "tensorrt" and args.upsample == "depth2space" and not any(
+        isinstance(m, torch.nn.ConvTranspose2d) for m in model.modules()
+    ):
+        # Attention U-Net, Residual U-Net and TransUNet upsample by interpolation:
+        # both export modes give the same graph, so we use the plain export.
+        args.upsample = "convtranspose"
 
     if args.cast is not None:
         model = model.to(device=device, dtype=CAST_DTYPES[args.cast])
@@ -307,7 +306,7 @@ def main():
             print(f"{args.quant} ONNX: {onnx_path.name}")
         # The engine accepts exactly the image sizes of the evaluated samples.
         profile = profile_from_sizes(image_sizes(base_dataset, sample_ids))
-        engine_path = get_engine(onnx_path, profile, tf32=use_tf32, n_channels=input_channels, rebuild=args.rebuild_engine)
+        engine_path = get_engine(onnx_path, profile, tf32=use_tf32, n_channels=n_input_channels, rebuild=args.rebuild_engine)
         forward = TensorRTModel(engine_path)
         trt_summary = {**forward.layer_summary(), "engine_bytes": forward.engine_bytes, "total_params": total_params}
         engine_mib = forward.engine_bytes / (1024 ** 2)

@@ -10,10 +10,9 @@ import torch.backends.cudnn as cudnn
 from torch import cuda, optim
 from torch.utils.data import DataLoader, Subset
 from prefetch_generator import BackgroundGenerator
-from models.unet_classic import UNetClassic
-from models.unet_modern import UNetModern
+from models import FIXED_WIDTH_MODELS, MODEL_NAMES, build_model
 from utilis.fp16_scaler import FP16ParamGradScaler
-from utilis.loss import DiceBCELoss
+from utilis.loss import DeepSupervisionLoss, DiceBCELoss
 from utilis.metrics import dice_score
 from utilis.reporting import (
     append_experiment_metrics,
@@ -37,6 +36,7 @@ from profiling.performance_logger import PerformanceLogger
 cudnn.benchmark = True
 
 from data.data_loading import BasicDataset
+from data.registry import DATASET_NAMES, input_channels
 from data.splits import get_split_indices
 from data.transforms import (
     DoubleCompose,
@@ -56,8 +56,8 @@ class BackgroundPrefetchDataLoader(DataLoader):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Prepare segmentation data for U-Net training.")
-    parser.add_argument("--dataset",required=True,choices=["Carvana", "ISBI", "ISIC"],help="Dataset name inside ./datasets/",)
-    parser.add_argument("--model",choices=["modern", "classic"],default="modern",help="U-Net architecture to train.",)
+    parser.add_argument("--dataset",required=True,choices=DATASET_NAMES,help="Dataset name inside ./datasets/",)
+    parser.add_argument("--model",choices=MODEL_NAMES,default="modern",help="U-Net architecture to train.",)
     parser.add_argument("--base-channels",type=int,default=64,help="Base channel count for the selected U-Net (default: 64).",)
     parser.add_argument("--batch-size", "-b", type=int, default=5)
     parser.add_argument("--epochs", type=int, default=10, metavar='N',help='number of epochs to train (default: 10)')
@@ -73,6 +73,8 @@ def parse_args():
     parser.add_argument("--output",type=Path,default=Path("checkpoints"),help="Directory for saved model checkpoints.",)
     parser.add_argument("--experiment-name", "--experiment_name", help="Optional name for a per-epoch CSV in <output>/performance/.")
     parser.add_argument("--split",type=int,choices=range(5),default=None,help=("Optional predefined split index (0-4). ""If omitted, use the existing seeded random split."),)
+    parser.add_argument("--pretrained",type=Path,default=None,metavar="NPZ",help="--model transunet only: ImageNet-21k weights R50+ViT-B_16.npz from Google's ViT release (see models/transunet.py).",)
+    parser.add_argument("--deep-supervision",action="store_true",help=("--model nested only: UNet++ with four output heads (X01..X04) and one BCE + Dice loss per head, ""averaged (paper Sec. 3.2). Validation and inference use the average of the heads (accurate mode)."),)
     parser.add_argument("--resume",type=Path,default=None,metavar="CHECKPOINT",help=("Resume training from a checkpoint, normally <output>/last_<experiment-name>.pth ""(or last_unet_<dataset>.pth without --experiment-name). ""--epochs is the total number of epochs, including those already trained."),)
 
     args = parser.parse_args()
@@ -81,6 +83,12 @@ def parse_args():
         parser.error("--batch-size must be positive")
     if args.base_channels < 1:
         parser.error("--base-channels must be positive")
+    if args.pretrained is not None and args.model != "transunet":
+        parser.error("--pretrained only applies to --model transunet.")
+    if args.deep_supervision and args.model != "nested":
+        parser.error("--deep-supervision only applies to --model nested.")
+    if args.model in FIXED_WIDTH_MODELS and args.base_channels != 64:
+        parser.error("--base-channels does not apply to --model transunet (its width is fixed by ResNet-50 and ViT-B).")
     if args.num_workers < 0:
         parser.error("--num-workers cannot be negative")
     if not 0 <= args.validation < 100:
@@ -221,23 +229,15 @@ def main():
         last_checkpoint_path = args.output / f"last_unet_{args.dataset}.pth"
 
     # Select the number of input channels for the chosen dataset.
-    input_channels = 1 if args.dataset == "ISBI" else 3
+    n_input_channels = input_channels(args.dataset)
 
 
-    # Create the selected U-Net using a one-output-channel setup.
-    if args.model == "classic":
-        model = UNetClassic(
-            1,
-            n_channels=input_channels,
-            base_channels=args.base_channels,
-        ).to(device)
-    else:
-        model = UNetModern(
-            n_classes=1,
-            n_channels=input_channels,
-            base_channels=args.base_channels,
-            batch_norm=True,
-        ).to(device)
+    # Create the selected architecture with one output channel (models/__init__.py).
+    model = build_model(args.model, n_input_channels, args.base_channels, args.deep_supervision)
+    if args.pretrained is not None:
+        model.load_pretrained_npz(args.pretrained)
+        print(f"Loaded pretrained ImageNet-21k weights from {args.pretrained}")
+    model = model.to(device)
 
     # Whole-model FP16/BF16: every parameter and buffer is converted once, so
     # gradients and the Adam state (created like the parameters) follow.
@@ -276,6 +276,9 @@ def main():
 
     # 8. Define Dice + BCE and the optimizer.
     criterion = DiceBCELoss()
+    # With --deep-supervision every UNet++ head gets its own loss during
+    # training; validation (evaluate) scores the averaged output with criterion.
+    train_criterion = DeepSupervisionLoss(criterion) if args.deep_supervision else criterion
     optimizer = optim.Adam(model.parameters(), lr=args.lr)
     sched = None
     # sched = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
@@ -362,17 +365,25 @@ def main():
                     dtype=amp_dtype if use_amp else torch.float32,
                     enabled=use_amp,
                 ):
-                    logits = model(images)
+                    if args.deep_supervision:
+                        # One output per head; the training Dice uses their
+                        # average, the output the model gives at inference.
+                        head_logits = model(images, return_all=True)
+                        logits = torch.stack(head_logits).mean(dim=0)
+                        prediction = [head.float() for head in head_logits]
+                    else:
+                        logits = model(images)
+                        prediction = logits.float()
 
                 # Calculate the loss in FP32 for numerical stability.
                 if experiment_csv is not None:
-                    loss, loss_components = criterion(
-                        logits.float(),
+                    loss, loss_components = train_criterion(
+                        prediction,
                         masks.float(),
                         return_components=True,
                     )
                 else:
-                    loss = criterion(logits.float(), masks.float())
+                    loss = train_criterion(prediction, masks.float())
 
                 # Backward pass and optimizer step.
                 scaler.scale(loss).backward()
@@ -476,7 +487,7 @@ def main():
             "best_val_loss": best_val_loss,
             "history": history,
             "dataset": args.dataset,
-            "input_channels": input_channels,
+            "input_channels": n_input_channels,
             "args": serializable_args(args),
         }
 

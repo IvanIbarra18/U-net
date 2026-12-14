@@ -9,7 +9,7 @@ inference tools, and utilities for analyzing the ISIC dataset.
 
 ## Architectures
 
-The `models/` directory contains two models:
+The `models/` directory contains six models:
 
 - **Classic U-Net** (`models/unet_classic.py`, `UNetClassic`): the original
   five-level architecture, with valid convolutions (no padding) and
@@ -19,11 +19,44 @@ The `models/` directory contains two models:
   convolutions, four encoder levels, and a bottleneck. It preserves the input
   height and width and allows the base channel count and BatchNorm to be
   configured.
+- **Attention U-Net** (`models/unet_attention.py`, `UNetAttention`): Oktay et
+  al., MIDL 2018 (arXiv:1804.03999), adapted from the official 3D code to 2D.
+  Additive attention gates on the three coarsest skip connections, bilinear
+  upsampling in the decoder, and deep supervision combined into one output.
+  Padded convolutions keep the input size. The papers are in `docs/papers/`.
+- **UNet++** (`models/unet_nested.py`, `UNetNested`): Zhou et al., DLMIA 2018
+  (arXiv:1807.10165). Nested, densely connected convolution nodes fill the
+  skip connections between encoder and decoder. Conv-BN-ReLU blocks like the
+  modern U-Net; the official block (no BatchNorm, dropout 0.5) is a
+  constructor option. `train.py --deep-supervision` adds the paper's deep
+  supervision: four heads (X01..X04), one BCE + Dice loss per head, and the
+  average of the heads as the output at inference (accurate mode).
+- **Residual U-Net** (`models/unet_residual.py`, `UNetResidual`): Zhang et
+  al., IEEE GRSL 2018 (arXiv:1711.10684). Every double convolution becomes a
+  full pre-activation residual unit, and downsampling uses stride-2
+  convolutions. Built with four downsampling steps like the other models;
+  `depth=3` gives the paper's configuration.
+- **TransUNet** (`models/transunet.py`, `TransUNet`): Chen et al., 2021
+  (arXiv:2102.04306), configuration R50-ViT-B/16. A ResNet-50 stem and a
+  12-layer Vision Transformer form the encoder; a cascaded upsampler with
+  skip connections decodes. About 105M parameters with a fixed width
+  (`--base-channels` does not apply). The paper starts from ImageNet-21k
+  weights: download
+  `https://storage.googleapis.com/vit_models/imagenet21k/R50%2BViT-B_16.npz`
+  (440 MiB) into `pretrained/` (ignored by git) and pass
+  `--pretrained pretrained/R50+ViT-B_16.npz` to `train.py`.
 
-Both models return logits for a binary mask. `train.py` uses the modern U-Net
-with 64 base channels and BatchNorm by default. Choose either architecture with
-`--model modern` or `--model classic`; `--base-channels` configures the channel
-count of either model.
+All models return logits for a binary mask. `train.py` uses the modern U-Net
+with 64 base channels and BatchNorm by default. Choose the architecture with
+`--model modern`, `classic`, `attention`, `nested`, `residual` or `transunet`;
+`--base-channels` configures the channel count of every model except
+TransUNet. The architectures are registered in `models/__init__.py`
+(`build_model`). Simulated quantization (`calibrate.py`, `test.py --quant`),
+the ONNX export and `--backend tensorrt` work for every model except the
+classic U-Net (its valid convolutions and center crops cannot be exported
+with dynamic image sizes; it is simulation only). In TransUNet the
+convolutions and the 72 Linear layers of the Transformer are quantized; the
+norms, the softmax and the two attention products stay in floating point.
 
 ## Project structure
 
@@ -45,8 +78,12 @@ count of either model.
 │   │   └── masks/
 │   └── subset_ISIC/          # Optional local dataset subset
 ├── models/
+│   ├── transunet.py
+│   ├── unet_attention.py
 │   ├── unet_classic.py
-│   └── unet_modern.py
+│   ├── unet_modern.py
+│   ├── unet_nested.py
+│   └── unet_residual.py
 ├── quantization/
 │   ├── bn_fold.py
 │   ├── calibrate.py
@@ -121,33 +158,25 @@ are loaded as three-channel RGB images. Images are converted to values between
 
 ## Installation
 
-Install PyTorch and the dependencies used by the scripts:
+Install PyTorch separately using the build that matches your system, then
+install the project dependencies (PyTorch itself is not listed in
+`requirements.txt`):
 
 ```bash
-pip install torch torchvision numpy Pillow tqdm tensorboard matplotlib scikit-learn prefetch-generator
+pip install -r requirements.txt
 ```
 
 Training uses CUDA when available and otherwise runs on the CPU.
 
-ONNX export and Q/DQ graph generation also require the ONNX packages supported
-by the installed PyTorch ONNX exporter:
+ONNX export and Q/DQ graph generation dependencies are included in
+`requirements.txt`. TensorRT inference is optional; install a TensorRT Python
+package compatible with the system's NVIDIA GPU, CUDA, and PyTorch environment
+using NVIDIA's installation instructions. There is no portable TensorRT
+install command for all platforms, and the PyTorch evaluation backend does not
+require TensorRT.
 
-```bash
-pip install onnx onnxscript
-```
-
-TensorRT inference is optional. Install a TensorRT Python package compatible
-with the system's NVIDIA GPU, CUDA, and PyTorch environment using NVIDIA's
-installation instructions; there is no portable TensorRT install command for
-all platforms. The PyTorch evaluation backend does not require TensorRT.
-`nvidia-ml-py` is optional and enables NVIDIA driver-version reporting:
-
-```bash
-pip install nvidia-ml-py
-```
-
-The project does not pin package versions in a dependency file. Record the
-environment used for an experiment with:
+Package versions are not pinned in `requirements.txt`. Record the environment
+used for an experiment with:
 
 ```bash
 python -m quantization.env_report
@@ -188,9 +217,11 @@ python data/splits.py --dataset ISIC --folds 5 --validation 10 --seed 42
 
 | Argument | Default | Description |
 |---|---:|---|
-| `--dataset` | Required | `Carvana`, `ISBI`, or `ISIC` |
-| `--model` | `modern` | `modern` or `classic` |
-| `--base-channels` | `64` | Base channel count for the selected U-Net |
+| `--dataset` | Required | `Carvana`, `ISBI`, `ISIC`, `Kvasir`, `BUSI`, `LiTS`, `LiTS_Tumor` or `DSB2018` (see `data/registry.py` and `docs/datasets/`) |
+| `--model` | `modern` | `modern`, `classic`, `attention`, `nested`, `residual` or `transunet` |
+| `--base-channels` | `64` | Base channel count for the selected U-Net (not TransUNet) |
+| `--pretrained` | None | `--model transunet` only: ImageNet-21k `R50+ViT-B_16.npz` weights |
+| `--deep-supervision` | Off | `--model nested` only: one loss per UNet++ head (paper Sec. 3.2); test, calibration and export read it from the checkpoint |
 | `--precision` | `FP32` | `FP32`, `FP16`, or `BF16` (AMP) |
 | `--cast` | None | `FP16` or `BF16`: whole model in 16 bits (experimental) |
 | `--tf32` | `off` | `on` allows TF32 in FP32 convolutions and matmuls (PyTorch's own default turns it on for convolutions) |
@@ -264,8 +295,9 @@ Use `--split full` to evaluate `datasets/test_<dataset>/`; without `--split`,
 the script recreates the checkpoint's training split and evaluates its
 validation portion. The split seed and validation percentage default to the
 values saved in the checkpoint (or 42 and 10%, respectively, if unavailable).
-For a classic U-Net checkpoint, use `--model classic`; pass the matching
-`--base-channels` if it differs from 64.
+The architecture and `--base-channels` are also read from the checkpoint
+(train.py stores them); pass `--model` and `--base-channels` only for
+checkpoints that do not record them.
 
 The default `--backend pytorch` supports FP32, FP16/BF16 autocast on CUDA,
 whole-model `--cast FP16` or `--cast BF16`, and optional `--tf32 on`. The
@@ -353,7 +385,7 @@ PyTorch types with their own kernels, no scales and no calibration.
 | `--act-calib METHOD --calib-file JSON` | Also quantize the input of every layer, per tensor, with a calibrated range |
 | `--act-dynamic` | Quantize activations per block of input channels, range computed on the fly (no calibration) |
 | `--act-format FMT` | Activation format different from the weights (e.g. `--quant INT4 --act-format INT8` = W4A8) |
-| `--fp-layers a,b` | Layers kept in FP32, weights and input (e.g. `enc1.block.0`) |
+| `--fp-layers a,b` | Layers kept in FP32, weights and input. First conv: `enc1.block.0` (modern, attention), `nodes.0_0.block.0` (nested), `encoder.0.residual.0,encoder.0.shortcut.0` (residual), `stem.root.conv` (transunet) |
 | `--backend {pytorch,tensorrt}` | Simulation or real engine |
 | `--upsample {convtranspose,depth2space}` | TensorRT graph for the upsamplers (FP8 uses `depth2space` automatically) |
 
@@ -465,7 +497,7 @@ against PyTorch mixes the effect of the engine with the effect of quantization.
 | `quantization/bn_fold.py` | Folds BatchNorm into the preceding convolution |
 | `quantization/quantize_model.py` | Applies the simulation to the model (weights once, activations through hooks) |
 | `quantization/calibrate.py` | Activation ranges from training images |
-| `quantization/export_onnx.py` | FP32 ONNX with dynamic H, W (exact rewrites of the ConvTranspose upsamplers) |
+| `quantization/export_onnx.py` | FP32 ONNX with dynamic H, W (exact export-time rewrites of ConvTranspose, GroupNorm and Linear) |
 | `quantization/qdq_onnx.py` | FP32 ONNX → ONNX with low-precision weights and Q/DQ nodes |
 | `quantization/trt_engine.py` | Builds, caches, inspects and runs TensorRT engines |
 | `quantization/env_report.py` | GPU, driver, CUDA, PyTorch and TensorRT versions |

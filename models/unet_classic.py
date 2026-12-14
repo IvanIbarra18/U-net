@@ -40,13 +40,7 @@ class UNetClassic(nn.Module):
     https://arxiv.org/pdf/1505.04597.pdf
     """
 
-    def __init__(
-        self,
-        n_classes: int,
-        n_channels: int = 1,
-        batch_norm: bool = False,
-        base_channels: int = 64,
-    ) -> None:
+    def __init__(self,n_classes: int,n_channels: int = 1,batch_norm: bool = False,base_channels: int = 64,) -> None:
         super().__init__()
 
         if n_classes < 1 or n_channels < 1 or base_channels < 1:

@@ -1,0 +1,837 @@
+\documentclass[11pt]{article}
+
+% --------------------------------------------------
+% Packages
+% --------------------------------------------------
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{float}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{listings}
+
+% --------------------------------------------------
+% Formatting
+% --------------------------------------------------
+\definecolor{darkblue}{RGB}{25,55,95}
+\definecolor{lightgray}{RGB}{245,245,245}
+\definecolor{codegray}{RGB}{90,90,90}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=darkblue,
+    urlcolor=darkblue,
+    citecolor=darkblue
+}
+
+\titleformat{\section}
+  {\large\bfseries\color{darkblue}}
+  {\thesection.}{0.5em}{}
+
+\titleformat{\subsection}
+  {\normalsize\bfseries}
+  {\thesubsection}{0.5em}{}
+
+\setlist[itemize]{noitemsep, topsep=3pt}
+\setlist[enumerate]{noitemsep, topsep=3pt}
+
+\pagestyle{fancy}
+\fancyhf{}
+\setlength{\headheight}{14pt}
+\lhead{\small Research Progress Report}
+\rhead{\small Medical Image Segmentation}
+\cfoot{\thepage}
+
+% --------------------------------------------------
+% Code listing style
+% --------------------------------------------------
+\lstset{
+    basicstyle=\ttfamily\small,
+    breaklines=true,
+    frame=single,
+    backgroundcolor=\color{lightgray},
+    keywordstyle=\color{darkblue},
+    commentstyle=\color{codegray},
+    showstringspaces=false
+}
+
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+% --------------------------------------------------
+% Document information
+% --------------------------------------------------
+\newcommand{\projecttitle}{
+    Low-Precision Deep Learning for Medical Image Segmentation
+}
+
+\newcommand{\researcher}{Jes\'us Iv\'an Ibarra}
+\newcommand{\advisor}{Dr. Pu Jiao}
+\newcommand{\reportdate}{December 8, 2026}
+\newcommand{\reportperiod}{[Start Date] -- December 7, 2026}
+
+% ==================================================
+% DOCUMENT
+% ==================================================
+\begin{document}
+
+\begin{center}
+    {\Large\bfseries Research Progress Report}\\[0.4em]
+    {\large \projecttitle}\\[1em]
+
+    \begin{tabular}{rl}
+        \textbf{Researcher:} & \researcher \\
+        \textbf{Advisor:} & \advisor \\
+        \textbf{Meeting Date:} & \reportdate \\
+        \textbf{Reporting Period:} & \reportperiod
+    \end{tabular}
+\end{center}
+
+\vspace{0.5em}
+\hrule
+\vspace{1em}
+
+% --------------------------------------------------
+\section{Research Objectives}
+
+Until now, the quantization study used one architecture (our modern U-Net)
+on two medical datasets (ISBI 2012, ISIC 2016) and one non-medical dataset
+(Carvana). To find out whether the effects of low precision depend on the
+data and on the architecture, this period broadened both axes. No training
+or quantization experiments were run; the work was data preparation, model
+implementation, and the extension of the quantization tools to the new
+models.
+
+\begin{itemize}
+    \item Integrate more medical segmentation datasets, covering new
+          modalities (endoscopy, ultrasound, CT, fluorescence and brightfield
+          microscopy), with documented and justified preprocessing.
+    \item Implement widely used U-Net variants from their original papers,
+          adapted to our binary segmentation pipeline and comparable to our
+          modern U-Net.
+    \item Extend the existing quantization pipeline (simulation and TensorRT)
+          to these new architectures.
+\end{itemize}
+
+% --------------------------------------------------
+\section{Work Completed}
+
+\subsection{Dataset Integration}
+
+Four new datasets (five \texttt{--dataset} options, because LiTS provides
+two targets) were converted to the repository's common layout:
+\texttt{datasets/data\_<name>/imgs} and \texttt{masks}, files named
+\texttt{sample\_000000}, binary masks stored losslessly as 0/255 PNG, and a
+\texttt{mapping.csv} that links every sample to its original file. Each
+dataset has a preparation script (\texttt{scripts/prepare\_<name>.py}) and a
+document with its nature, findings and decisions
+(\texttt{docs/datasets/<name>.md}, also copied as \texttt{README.md} into
+the dataset folder). The number of input channels of each dataset is now
+declared in one place, \texttt{data/registry.py}, from which the
+\texttt{--dataset} options of \texttt{train.py}, \texttt{test.py} and the
+quantization scripts are built.
+
+\begin{table}[H]
+    \centering
+    \caption{All datasets available in the pipeline. The first four are new.
+    ``Test'' is a held-out set evaluated only once, for the final results.}
+    \label{tab:datasets}
+    \small
+    \begin{tabularx}{\textwidth}{l l c r c Y}
+        \toprule
+        \textbf{\texttt{--dataset}} &
+        \textbf{Modality} &
+        \textbf{Ch.} &
+        \textbf{Pairs} &
+        \textbf{Res.} &
+        \textbf{Notes} \\
+        \midrule
+        \texttt{Kvasir} & Colonoscopy (RGB) & 3 & 1,000 & 333 &
+            Polyp segmentation \\
+        \texttt{BUSI} & Breast ultrasound & 1 & 647 & 545 &
+            Lesion segmentation; normal class excluded \\
+        \texttt{LiTS} & Abdominal CT slices & 1 & 16,383 + 2,760 test & 1 &
+            Liver; split by patient \\
+        \texttt{LiTS\_Tumor} & Abdominal CT slices & 1 & 5,948 + 1,166 test & 1 &
+            Liver tumor; same patients as \texttt{LiTS} \\
+        \texttt{DSB2018} & Nuclei microscopy & 3 & 670 & 9 &
+            Instance masks merged into one \\
+        \midrule
+        \texttt{ISBI} & Electron microscopy & 1 & 30 & 1 & 512 $\times$ 512 \\
+        \texttt{ISIC} & Dermoscopy & 3 & 900 + 379 test & 74 & ISIC 2016 Part 1 \\
+        \texttt{Carvana} & Car photos (not medical) & 3 & 5,088 & 1 &
+            1918 $\times$ 1280 \\
+        \bottomrule
+    \end{tabularx}
+\end{table}
+
+\noindent ``Res.'' is the number of distinct image resolutions. Several
+datasets have hundreds of them, so the complete counts (width, height,
+number of samples) are stored as CSV files, one per folder:
+\texttt{datasets/<folder>/resolution\_counts.csv}, with a copy under version
+control in \texttt{docs/datasets/resolutions/}. They are generated by
+\texttt{python scripts/dataset\_stats.py --csv}. The most frequent
+resolutions are listed below for each new dataset.
+
+A common rule motivated two of the decisions below. Our Dice uses $+1$
+smoothing, so on an image whose ground truth is empty, an empty prediction
+scores 1.0 and a prediction with a few false-positive pixels scores close
+to 0. Many empty masks would therefore make the mean Dice measure mostly how
+often the network predicts nothing, rather than the quality of its
+contours. In addition, the training random crop (\texttt{DoubleRandomCrop})
+now zero-pads samples smaller than the crop, because several new datasets
+contain images smaller than the default crop of 512 pixels.
+
+% ..................................................
+\subsubsection*{Kvasir-SEG (\texttt{--dataset Kvasir})}
+
+\textbf{Nature.} 1,000 colonoscopy frames, each containing at least one
+polyp, with expert masks verified by a gastroenterologist (Jha et al.,
+MMM 2020). Illumination and color depend on the endoscope.
+
+\textbf{Preparation and reasons.}
+\begin{itemize}
+    \item The masks were stored as JPEG, so compression left gray values
+          around the polyp border. They were thresholded at 127 and saved as
+          binary PNG.
+    \item The bounding boxes and annotated images of the download serve
+          detection, not segmentation, and were not kept.
+    \item Ordinary seeded random split: the dataset has no patient
+          identifiers and no known duplicate problem.
+    \item Dr.~Kim's geometric and color augmentations were added to
+          \texttt{data/transforms.py}, available but not enabled, with his
+          recommendation for Kvasir. His recommended architecture
+          (4 levels, 32--64--128--256, bottleneck 512, 7,763,041 parameters)
+          is exactly our modern U-Net with \texttt{--base-channels 32}.
+\end{itemize}
+
+\begin{table}[H]
+    \centering
+    \caption{Kvasir: most frequent resolutions (1,000 samples, 333 resolutions,
+    widths 332--1920 px, heights 352--1072 px; polyp area mean 15.4\%).}
+    \small
+    \begin{tabular}{lr}
+        \toprule
+        \textbf{Resolution (W $\times$ H)} & \textbf{Samples} \\
+        \midrule
+        622 $\times$ 530 & 78 \\
+        626 $\times$ 547 & 66 \\
+        626 $\times$ 546 & 61 \\
+        622 $\times$ 529 & 56 \\
+        622 $\times$ 528 & 53 \\
+        622 $\times$ 531 & 50 \\
+        570 $\times$ 530 & 33 \\
+        326 other resolutions & 603 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+% ..................................................
+\subsubsection*{BUSI (\texttt{--dataset BUSI})}
+
+\textbf{Nature.} Breast ultrasound images from Baheya Hospital, Cairo
+(Al-Dhabyani et al., Data in Brief 2020): about 780 images from about 600
+patients, in three folders, \emph{benign} (437), \emph{malignant} (210) and
+\emph{normal} (133). The dataset serves both classification (the folder is
+the label) and lesion segmentation (radiologist masks).
+
+\textbf{Preparation and reasons.}
+\begin{itemize}
+    \item \textbf{Binary lesion segmentation.} When an image has several
+          masks (several lesions, 17 images), they are merged with a
+          pixel-wise OR. The class is kept in \texttt{mapping.csv} for
+          stratification and per-class reporting.
+    \item \textbf{The normal class is excluded.} Its 133 masks are empty, so
+          there is nothing to segment and, by the rule above, they would
+          distort the mean Dice. This is the usual practice in the BUSI
+          segmentation literature (e.g.\ DBU-Net, PLOS ONE 2023), which works
+          with the 647 benign and malignant images. A preparation option
+          keeps them for a later false-positive analysis.
+    \item \textbf{One grayscale channel.} Ultrasound is a grayscale modality,
+          and the files are RGB with identical channels (the conversion is
+          exact). The input tensor and the first convolution are three times
+          smaller. 15 images with colored on-screen marks use the standard
+          luminance conversion and are flagged.
+    \item \textbf{More images than patients, and duplicates.} Patient
+          identifiers are not released, so a patient-level split is
+          impossible; this limitation must be reported. The literature also
+          reports that about 19\% of BUSI images are copies of other images.
+          We detected exact and near-duplicates (pixel hash and perceptual
+          difference hash): 228 of the 647 images fall into 106 groups,
+          confirmed visually. Duplicates are kept but \textbf{grouped}: a
+          group is never split between training and validation, and the
+          split is stratified by class (about 32\% malignant on both sides).
+\end{itemize}
+
+\begin{table}[H]
+    \centering
+    \caption{BUSI: samples per class and most frequent resolutions (647 samples,
+    545 resolutions, widths 190--1048 px, heights 324--719 px).}
+    \small
+    \begin{tabular}{lrr@{\hspace{3em}}lr}
+        \toprule
+        \textbf{Class} & \textbf{Pairs} & \textbf{Lesion area} &
+        \textbf{Resolution (W $\times$ H)} & \textbf{Samples} \\
+        \midrule
+        benign    & 437 & 6.9\%  & 557 $\times$ 465 & 6 \\
+        malignant & 210 & 14.7\% & 564 $\times$ 469 & 4 \\
+        total     & 647 & 9.4\%  & 6 resolutions    & 3 each \\
+                  &     &        & 537 other resolutions & 619 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+% ..................................................
+\subsubsection*{LiTS (\texttt{--dataset LiTS} and \texttt{LiTS\_Tumor})}
+
+\textbf{Nature.} The Liver Tumor Segmentation Benchmark (Bilic et al.,
+Medical Image Analysis 2023): contrast-enhanced abdominal CT of 131 patients,
+labeled background / liver / tumor. Our copy is a Kaggle PNG export: 58,638
+axial slices of 256 $\times$ 256 pixels.
+
+\textbf{Findings.}
+\begin{itemize}
+    \item The masks looked black because they were stored as 0/1; they were
+          rescaled to 0/255 so they can be inspected.
+    \item The empty-mask flags of the Kaggle CSVs are inverted (0 of 400
+          sampled slices matched), so the CSVs and their split were ignored.
+    \item Two thirds of the slices contain no liver and 88\% no tumor.
+    \item The intensities were already windowed to 8 bits by the exporter,
+          the slices are downsampled from 512 to 256, and the orientation is
+          flipped with respect to the radiological convention.
+\end{itemize}
+
+\textbf{Preparation and reasons.}
+\begin{itemize}
+    \item \textbf{Two binary datasets} from the same patients: liver (large
+          organ, the clean starting point) and tumor (small objects, the
+          interesting case for quantization, because small structures should
+          suffer first from reduced precision).
+    \item \textbf{Only slices that contain the target}, by the empty-mask
+          rule above.
+    \item \textbf{Patient-level split.} Neighboring slices are nearly
+          identical, so a slice-level split would leak. 20 patients (15\%)
+          are held out as a test set; train/validation folds also keep each
+          patient on one side.
+    \item One grayscale channel (the RGB channels were identical); train with
+          \texttt{--crop 256}.
+\end{itemize}
+
+\begin{table}[H]
+    \centering
+    \caption{LiTS: every slice is 256 $\times$ 256.}
+    \small
+    \begin{tabular}{lrrcc}
+        \toprule
+        \textbf{Folder} & \textbf{Slices} & \textbf{Patients} &
+        \textbf{Slices / patient (min / med / max)} &
+        \textbf{Foreground (mean / med)} \\
+        \midrule
+        \texttt{data\_LiTS}       & 16,383 & 111 & 29 / 139 / 299 & 6.9\% / 6.3\% \\
+        \texttt{test\_LiTS}       & 2,760  & 20  & 36 / 116 / 277 & 7.4\% / 6.5\% \\
+        \texttt{data\_LiTS\_Tumor} & 5,948  & 99  & 3 / 35 / 245   & 0.9\% / 0.3\% \\
+        \texttt{test\_LiTS\_Tumor} & 1,166  & 19  & 4 / 51 / 226   & 1.4\% / 0.5\% \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+% ..................................................
+\subsubsection*{2018 Data Science Bowl (\texttt{--dataset DSB2018})}
+
+\textbf{Nature.} Kaggle's 2018 Data Science Bowl, also distributed as
+BBBC038 (Caicedo et al., Nature Methods 2019): 670 microscopy images of cell
+nuclei from many experiments, organisms and imaging modalities. The original
+task was instance segmentation, so each image comes with one mask per
+nucleus (1 to 375 masks per image, 29,461 nuclei in total).
+
+\textbf{Preparation and reasons.}
+\begin{itemize}
+    \item \textbf{Semantic segmentation:} all nucleus masks of an image are
+          merged into one binary mask (no two masks overlap, so no pixel is
+          lost). The nucleus count is kept in \texttt{mapping.csv}.
+    \item \textbf{Three channels:} the constant alpha channel was removed;
+          the stained brightfield images are real color images.
+    \item \textbf{Split stratified by image type} (fluorescence,
+          brightfield, gray with bright background), because the color
+          images are only 16\% of the dataset. The known annotation errors of
+          the stage-1 set were not corrected; we use the original masks.
+\end{itemize}
+
+\begin{table}[H]
+    \centering
+    \caption{DSB2018: image types and all resolutions (670 samples).}
+    \small
+    \begin{tabular}{lrr@{\hspace{3em}}lr}
+        \toprule
+        \textbf{Image type} & \textbf{Images} & \textbf{Nucleus area} &
+        \textbf{Resolution (W $\times$ H)} & \textbf{Samples} \\
+        \midrule
+        fluorescence & 546 & 12.8\% & 256 $\times$ 256 & 334 \\
+        brightfield  & 108 & 21.1\% & 320 $\times$ 256 & 112 \\
+        gray\_bright & 16  & 1.9\%  & 696 $\times$ 520 & 92 \\
+        total        & 670 & 13.9\% & 360 $\times$ 360 & 91 \\
+                     &     &        & 1024 $\times$ 1024 & 16 \\
+                     &     &        & 640 $\times$ 512 & 13 \\
+                     &     &        & 1272 $\times$ 603 & 6 \\
+                     &     &        & 347 $\times$ 260 & 5 \\
+                     &     &        & 1388 $\times$ 1040 & 1 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+% ..................................................
+\subsection{Model Development}
+
+Five architectures were added to \texttt{models/}. Each is a faithful
+re-implementation of the official code (or of the paper, when no code was
+released), adapted to our pipeline in the same way:
+\begin{itemize}
+    \item one output channel of logits (binary segmentation; the sigmoid is
+          applied by the loss and the metrics);
+    \item padded convolutions and upsampling to the exact size of the skip
+          connection, so the output has the size of the input for any image
+          size (validation and test use full images of varying size);
+    \item 2D, with the number of input channels taken from the dataset;
+    \item the same depth as the modern U-Net (four downsampling steps) and
+          the same \texttt{--base-channels} parameter, so that models of
+          comparable size can be built. The default of 64 matches our other
+          models.
+\end{itemize}
+
+\noindent Each file opens with a comment that cites the paper and the
+official code and lists every adaptation. The papers are stored in
+\texttt{docs/papers/}. A model is selected with
+\texttt{--model \{modern, classic, attention, nested, residual, transunet\}}.
+
+\paragraph{Reference: modern U-Net} (\texttt{models/unet\_modern.py}). Four
+encoder levels of two $3\times3$ Conv--BN--ReLU, $2\times2$ max pooling, a
+bottleneck, $2\times2$ transposed convolutions for upsampling, concatenation
+of the skip connections, and a $1\times1$ output convolution.
+
+\paragraph{Attention U-Net} (\texttt{models/unet\_attention.py}; Oktay et
+al., MIDL 2018). The blocks are the same double convolutions; the attention
+lives only in the skip connections. Before an encoder map $x$ is
+concatenated, an \emph{additive attention gate} multiplies each pixel by a
+coefficient $\alpha \in [0,1]$ computed from $x$ and from a gating signal
+$g$, the coarser decoder map one level below:
+$\alpha = \sigma\big(\psi(\mathrm{ReLU}(\theta(x) + \phi(g)))\big)$, so the
+network learns to suppress background regions. Differences from the modern
+U-Net, all taken from the official code:
+\begin{itemize}
+    \item gates on the three coarsest skip connections only (the
+          full-resolution skip is not gated);
+    \item \textbf{bilinear interpolation} in the decoder instead of
+          transposed convolutions;
+    \item \textbf{deep supervision}: each decoder level is projected to the
+          output and a $1\times1$ convolution combines the four maps into the
+          single output, which is the only one compared with the mask (the
+          intermediate maps are supervised only through the fusion), so the
+          training loop is unchanged;
+    \item Kaiming initialization. The original is 3D (CT volumes) and uses a
+          base width of 16; ours is 2D. Its depth (four downsampling steps)
+          already matched ours.
+\end{itemize}
+
+\paragraph{UNet++} (\texttt{models/unet\_nested.py}; Zhou et al., DLMIA
+2018). The encoder is the U-Net encoder; the gap between encoder and decoder
+is filled with \emph{nested, densely connected} convolution nodes. Node
+$X^{i,j}$ concatenates the upsampled node below it with all previous nodes of
+its level, $X^{i,j} = H([U(X^{i+1,j-1}), X^{i,0}, \dots, X^{i,j-1}])$, so the
+encoder features are refined before they meet the decoder (15 nodes instead
+of 9 blocks). Upsampling is a transposed convolution and downsampling max
+pooling, as in our U-Net. Depth unchanged (four steps, as in the paper).
+Adaptations:
+\begin{itemize}
+    \item \textbf{Blocks:} the official code uses Conv--ReLU--Dropout(0.5)
+          twice, without BatchNorm. Our default is Conv--BN--ReLU, like the
+          modern U-Net, so the comparison concerns the topology; the original
+          block is a constructor option. With it, base 32 and one input
+          channel, our model has 9,041,601 parameters, matching the paper's
+          9.04M.
+    \item \textbf{Deep supervision.} The paper reports UNet++ with and
+          without it; the official code has it off by default, and so do we
+          (one head on $X^{0,4}$). With \texttt{--deep-supervision}, four
+          heads on $X^{0,1}$ to $X^{0,4}$ are each trained with their own
+          BCE + Dice loss (mean of the four), as in the paper, and the
+          output at inference is their average (``accurate mode''). Unlike a
+          single loss on a fused output (Attention U-Net), every head is then
+          a segmentation on its own, which is what allows the paper's pruning
+          (``fast mode''). In the paper, deep supervision helped on liver
+          (+3.2 IoU) and lung nodules but not on nuclei or polyps.
+\end{itemize}
+
+\paragraph{Residual U-Net} (\texttt{models/unet\_residual.py}; Zhang et al.,
+IEEE GRSL 2018; no official code). Every double convolution becomes a
+\emph{full pre-activation residual unit},
+$y = \mathrm{shortcut}(x) + \mathrm{Conv}(\mathrm{ReLU}(\mathrm{BN}(\mathrm{Conv}(\mathrm{ReLU}(\mathrm{BN}(x))))))$.
+Differences:
+\begin{itemize}
+    \item \textbf{stride-2 convolutions instead of max pooling} for
+          downsampling (the bottleneck also downsamples);
+    \item upsampling by \textbf{nearest-neighbor interpolation} (the paper
+          does not name the method), not transposed convolution;
+    \item $1\times1$ convolution + BN shortcuts where the shape changes (the
+          paper only writes the identity, which is impossible there).
+    \item \textbf{Depth: one level more than the paper.} The paper uses three
+          downsampling steps (64--128--256, bridge 512, 7.8M parameters). We
+          use four by default (bridge $16\times$ base), like our other
+          models; \texttt{depth=3} restores the paper's network. Without the
+          projection shortcuts, which the paper apparently does not count,
+          it has 7,787,905 parameters, matching the reported 7.8M.
+\end{itemize}
+
+\paragraph{TransUNet} (\texttt{models/transunet.py}; Chen et al., 2021).
+A hybrid CNN--Transformer encoder with a U-Net-style decoder, configuration
+R50-ViT-B/16 as in the paper:
+\begin{itemize}
+    \item \textbf{CNN stem:} the first three stages of a ResNet-50 v2
+          ($7\times7$ stride-2 convolution, max pooling, 3/4/9 bottleneck
+          units) bring the image to $H/16$ and provide the skip connections at
+          $H/2$, $H/4$, $H/8$. It uses \textbf{GroupNorm and weight
+          standardization}, not BatchNorm.
+    \item \textbf{Transformer:} every pixel of the $H/16$ map becomes a
+          token; 12 layers of 12-head self-attention (ViT-Base, 768
+          dimensions). Each position attends to all others, so the bottleneck
+          has a global receptive field.
+    \item \textbf{Decoder:} four blocks of bilinear upsampling, concatenation
+          and two Conv--BN--ReLU (256--128--64--16 channels).
+    \item \textbf{Not width-comparable:} about 105M parameters with a fixed
+          width (\texttt{--base-channels} does not apply), because the design
+          reuses ImageNet-21k weights for the ResNet and the Transformer
+          (97.9M of the parameters). These weights were downloaded and can be
+          loaded with \texttt{--pretrained}.
+    \item Adaptations: arbitrary input sizes (position embeddings resized to
+          the token grid on the fly), 1-channel images repeated to 3 channels
+          (as in the official code), and a fused attention kernel that avoids
+          storing the attention matrix of large validation images.
+    \item Verified against the official code: with the same weights, the
+          outputs agree to $10^{-8}$, and the pretrained loader yields the same
+          parameters as the official one.
+\end{itemize}
+
+\begin{table}[H]
+    \centering
+    \caption{Architectural differences with respect to the modern U-Net
+    (default configuration in this repository).}
+    \label{tab:models}
+    \small
+    \begin{tabularx}{\textwidth}{l l l l Y}
+        \toprule
+        \textbf{Model} & \textbf{Downsampling} & \textbf{Upsampling} &
+        \textbf{Normalization} & \textbf{Skip connections / extras} \\
+        \midrule
+        Modern U-Net & max pooling & transposed conv & BN &
+            concatenation \\
+        Attention U-Net & max pooling & bilinear & BN &
+            attention gates on 3 skips; deep supervision \\
+        UNet++ & max pooling & transposed conv & BN (orig.\ dropout) &
+            nested dense nodes \\
+        Residual U-Net & stride-2 conv & nearest & BN (pre-act.) &
+            residual units; one more level than the paper \\
+        TransUNet & strided conv + pooling & bilinear & GN, LN, BN &
+            ViT bottleneck; ImageNet-21k weights \\
+        \bottomrule
+    \end{tabularx}
+\end{table}
+
+\begin{table}[H]
+    \centering
+    \caption{Number of parameters (3 input channels, 1 output channel).}
+    \label{tab:params}
+    \small
+    \begin{tabular}{lrrr}
+        \toprule
+        \textbf{Model} & \textbf{base 32} & \textbf{base 64 (default)} &
+        \textbf{vs.\ modern U-Net} \\
+        \midrule
+        Modern U-Net    & 7,763,041  & 31,037,633  & -- \\
+        Attention U-Net & 8,808,396  & 35,202,956  & $+13\%$ \\
+        UNet++          & 9,045,825  & 36,165,249  & $+17\%$ \\
+        Residual U-Net  & 8,290,209  & 33,136,449  & $+7\%$ \\
+        TransUNet       & \multicolumn{2}{c}{105,275,921 (fixed)} & $3.4\times$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{Quantization Pipeline for the New Architectures}
+\label{sec:quant-pipeline}
+
+The quantization tools (BatchNorm folding, calibration, simulated
+quantization, ONNX export, Q/DQ graphs and TensorRT engines) previously
+assumed \texttt{UNetModern}. They now read the architecture from the
+checkpoint and support every model except the classic U-Net in TensorRT (its
+valid convolutions and center crops cannot be exported with dynamic image
+sizes; it remains simulation only). The changes, each checked against the
+FP32 PyTorch model:
+\begin{itemize}
+    \item \textbf{Quantized layers.} Every \texttt{Conv2d},
+          \texttt{ConvTranspose2d} and \texttt{Linear} layer: weights per
+          output channel, inputs per tensor (static) or per block (dynamic).
+          For TransUNet this adds the 72 Linear layers of the Transformer
+          (more than 99\% of its parameters are now covered). Norms,
+          softmax, sigmoid gates and the attention products $QK^\top$ and
+          $AV$ stay in floating point.
+    \item \textbf{Normalization.} BatchNorm is folded where it follows a
+          convolution. The pre-activation BatchNorm of the Residual U-Net
+          (after an addition, before a ReLU) cannot be folded and stays as a
+          floating-point scale and shift (8 layers). TransUNet's weight
+          standardization is computed once and stored in plain convolutions
+          (52 layers) before quantization, so that the quantized weights are
+          the weights actually used.
+    \item \textbf{Shared tensors.} The in-place activation quantization of
+          the modern U-Net would corrupt tensors that several layers read
+          (dense skips in UNet++, residual shortcuts, attention $Q/K/V$); it
+          is used only where it is safe.
+    \item \textbf{ONNX export.} Exact export-time rewrites keep the image
+          size symbolic: the transposed convolutions of UNet++ (as for the
+          modern U-Net), GroupNorm written with explicit mean and variance
+          (TensorRT~11.5 computed the default GroupNorm graph wrongly after a
+          stride-2 convolution), and Linear layers with named weights so
+          that the Q/DQ step can match them with the calibration.
+\end{itemize}
+
+\noindent
+As a functional check (not a result), the one-epoch Kvasir checkpoints of
+each model were evaluated in all paths. The Dice values are low because the
+models were trained for one epoch; what matters is that TensorRT reproduces
+the simulation (Table~\ref{tab:quant-check}).
+
+\begin{table}[H]
+    \centering
+    \caption{Agreement between simulated and real (TensorRT) quantization on
+    one-epoch checkpoints (Kvasir validation split, W8A8, percentile-99.99
+    calibration from 8 images, RTX 4060 Laptop, TensorRT 11.5). Last column:
+    layers that run with INT8 / FP8 kernels in the engine.}
+    \label{tab:quant-check}
+    \small
+    \begin{tabular}{l c c c c c c c}
+        \toprule
+        & \multicolumn{2}{c}{\textbf{FP32}} & \multicolumn{2}{c}{\textbf{INT8}} &
+          \multicolumn{2}{c}{\textbf{FP8}} & \textbf{Low-precision} \\
+        \textbf{Model} & PyTorch & TRT & sim. & TRT & sim. & TRT & \textbf{layers} \\
+        \midrule
+        Attention U-Net & 0.2885 & 0.2885 & 0.2897 & 0.2898 & 0.2968 & 0.2965 & 39 / 39 \\
+        UNet++          & 0.3253 & 0.3253 & 0.3184 & 0.3185 & 0.3508 & 0.3505 & 41 / 41 \\
+        Residual U-Net  & 0.4028 & 0.4028 & 0.4039 & 0.4039 & 0.4001 & 0.4000 & 28 / 28 \\
+        TransUNet (pretr.) & 0.6032 & 0.6032 & 0.6021 & 0.6022 & 0.6037 & 0.6035 & 135 / 134$^{*}$ \\
+        \bottomrule
+    \end{tabular}
+
+    \vspace{0.3em}
+    \footnotesize $^{*}$In FP8, TensorRT runs the first convolution of
+    TransUNet (7$\times$7, stride 2, 3 input channels) in FP32 with the
+    FP8-rounded weights; it has no FP8 kernel for that shape.
+\end{table}
+
+\subsection{Experimental Setup}
+
+\begin{itemize}
+    \item \textbf{Hardware (development):} laptop with NVIDIA GeForce RTX 4060
+          Laptop GPU (8 GB). Earlier experiments: NVIDIA L40S (cluster) and
+          RTX 5080 (desktop).
+    \item \textbf{Framework:} PyTorch 2.11 (CUDA 12.8), TensorRT 11.5.
+    \item \textbf{Precision:} FP32 for the model checks; INT8 and FP8
+          (simulated and TensorRT) for the pipeline check of
+          Table~\ref{tab:quant-check}.
+    \item \textbf{Training configuration:} unchanged (BCE + Dice loss,
+          random crop; augmentation of Dr.~Kim available but disabled).
+    \item \textbf{Evaluation protocol:} 90/10 train/validation splits (5 saved
+          folds per dataset), grouped by patient (LiTS) or duplicate group
+          (BUSI), and stratified by class (BUSI) or image type (DSB2018);
+          held-out test sets for ISIC and LiTS.
+\end{itemize}
+
+% --------------------------------------------------
+\section{Experimental Results}
+
+No experiments were run in this period. Every new model was only checked for
+correctness: output shapes for arbitrary image sizes, gradients, one training
+epoch on Kvasir followed by an evaluation with \texttt{test.py} (which
+reproduced the validation Dice), and the 73 existing unit tests. The
+single-epoch Dice values were all between 0.29 and 0.60 and say nothing
+about the final accuracy, so they are not reported as results.
+
+\subsection{Key Observations}
+
+\begin{itemize}
+    \item The fidelity checks reproduce the published parameter counts of
+          UNet++ (9.04M) and of the Residual U-Net (7.8M) and the exact
+          outputs of the official TransUNet, which supports the correctness of
+          the re-implementations.
+    \item The papers do not agree on several design choices that matter for
+          quantization: transposed convolution vs.\ interpolation, max
+          pooling vs.\ strided convolution, BatchNorm vs.\ GroupNorm/LayerNorm,
+          and convolution vs.\ self-attention.
+    \item Data quality issues are common and affect the evaluation:
+          duplicated images in BUSI, inverted metadata and leakage risk in
+          LiTS, annotation errors in DSB2018, JPEG-compressed masks in Kvasir.
+\end{itemize}
+
+% --------------------------------------------------
+\section{Discussion}
+
+The new architectures differ from the modern U-Net exactly in the operations
+the quantization pipeline was built around (Conv--BN pairs, transposed
+convolutions, one reader per tensor). The pipeline now handles them
+(Section~\ref{sec:quant-pipeline}), but the extension raises questions that
+only experiments can answer (verified facts only so far; the behavior under
+quantization is a hypothesis to test):
+\begin{itemize}
+    \item interpolation-based upsampling (Attention U-Net, Residual U-Net,
+          TransUNet) has no weights to quantize, unlike transposed
+          convolutions;
+    \item attention gates multiply features by sigmoid coefficients, and
+          self-attention uses softmax and LayerNorm, operations that are often
+          kept in higher precision;
+    \item GroupNorm and LayerNorm cannot be folded into the preceding layer
+          like BatchNorm, and neither can the pre-activation BatchNorm of the
+          Residual U-Net; they stay as floating-point operations between the
+          quantized layers;
+    \item TransUNet's size and its dependence on pretraining make it a
+          different kind of model; its comparison with the CNNs must state
+          whether it was pretrained.
+\end{itemize}
+
+% --------------------------------------------------
+\section{Code and Reproducibility}
+
+\begin{table}[H]
+    \centering
+    \caption{Relevant implementation files.}
+    \label{tab:code}
+    \small
+    \begin{tabularx}{\textwidth}{l l Y}
+        \toprule
+        \textbf{Component} &
+        \textbf{File / Directory} &
+        \textbf{Description} \\
+        \midrule
+        Models & \texttt{models/unet\_attention.py} & Attention U-Net \\
+               & \texttt{models/unet\_nested.py} & UNet++ \\
+               & \texttt{models/unet\_residual.py} & Residual U-Net \\
+               & \texttt{models/transunet.py} & TransUNet (R50-ViT-B/16) \\
+        Papers & \texttt{docs/papers/} & PDFs of the four papers \\
+        Datasets & \texttt{scripts/prepare\_*.py} &
+            Preparation of Kvasir, BUSI, LiTS, DSB2018 \\
+                 & \texttt{data/registry.py} & Dataset names and input channels \\
+                 & \texttt{data/splits.py} & Grouped and stratified splits \\
+                 & \texttt{docs/datasets/} & One document per dataset; resolution CSVs \\
+                 & \texttt{scripts/dataset\_stats.py} & Sample and resolution statistics \\
+        Augmentation & \texttt{data/transforms.py} &
+            Crop padding; Dr.~Kim's augmentations (disabled) \\
+        Training & \texttt{train.py} & \texttt{--model}, \texttt{--pretrained},
+            \texttt{--deep-supervision} \\
+        Evaluation & \texttt{test.py} & Inference and metrics \\
+        Quantization & \texttt{quantization/} &
+            All models (classic U-Net: simulation only) \\
+        Tests & \texttt{tests/test\_quantize\_all\_models.py} &
+            Folding and simulation on every model \\
+              & \texttt{tests/test\_export\_all\_models.py} &
+            ONNX export and Q/DQ (incl.\ Linear) on every model \\
+              & \texttt{tests/test\_deep\_supervision.py} &
+            UNet++ deep supervision (one loss per head) \\
+        \bottomrule
+    \end{tabularx}
+\end{table}
+
+\subsection{Reproduction Commands}
+
+\begin{lstlisting}[language=bash]
+# Datasets
+python scripts/prepare_kvasir.py
+python scripts/prepare_busi.py
+python scripts/prepare_lits.py
+python scripts/prepare_dsb2018.py
+python data/splits.py --dataset BUSI      # likewise for the others
+python scripts/dataset_stats.py --csv
+
+# Models (example)
+python train.py --dataset Kvasir --model residual --base-channels 32 --crop 320
+python train.py --dataset Kvasir --model transunet \
+    --pretrained pretrained/R50+ViT-B_16.npz --crop 256
+\end{lstlisting}
+
+\noindent
+\textbf{Repository:} \url{https://github.com/IvanIbarra18/U-net}
+
+\noindent
+\textbf{Branch:} \texttt{main}
+
+\noindent
+\textbf{Git commit:} \texttt{[Commit hash]}
+
+% --------------------------------------------------
+\section{Next Steps}
+
+\begin{enumerate}
+    \item Train FP32 baselines of every architecture on the new datasets,
+          with a common protocol, as the reference for the quantization
+          experiments.
+    \item Run the quantization study (INT8, FP8 and 4-bit formats, simulated
+          and in TensorRT) on every architecture, with the same calibration
+          protocol as for the modern U-Net.
+    \item Decide whether UNet++ is trained with deep supervision, and
+          whether its pruned variants (fast mode) are combined with
+          quantization.
+\end{enumerate}
+
+% --------------------------------------------------
+\section{Questions and Discussion Points}
+
+\begin{itemize}
+    \item \textbf{Fidelity vs.\ comparability.} Should each model follow its
+          original paper exactly (e.g.\ three levels for the Residual U-Net,
+          no BatchNorm and dropout 0.5 for UNet++, base width 16 for Attention
+          U-Net), or be adjusted slightly to be comparable with our modern
+          U-Net (same depth, same normalization, same base channels), as
+          implemented by default? Both variants are available.
+    \item \textbf{Training recipe.} One common recipe for all models, or the
+          recipe of each paper (e.g.\ TransUNet: SGD, learning rate 0.01,
+          momentum 0.9)?
+    \item \textbf{TransUNet.} Use the ImageNet-21k pretraining, as in the
+          paper, although our CNNs are trained from scratch?
+    \item \textbf{TransUNet quantization: SmoothQuant and AWQ.} Our pipeline
+          quantizes the weights of all its convolutions and linear layers and
+          the inputs of those layers (per-tensor static INT8/FP8, or
+          per-block dynamic FP4). LayerNorm, softmax and the two
+          activation-by-activation products of self-attention
+          ($QK^\top$ and $AV$) stay in floating point. Transformers are known
+          to produce a few activation channels with very large values
+          (outliers), especially after LayerNorm, which makes per-tensor
+          activation quantization lose accuracy. Should we (a) keep the
+          current scheme, (b) also quantize the attention products, and/or
+          (c) apply SmoothQuant (Xiao et al., 2023), which moves the
+          activation outliers into the weights with a per-channel scaling
+          before W8A8, or AWQ (Lin et al., 2024), which protects the weight
+          channels with the largest activations in weight-only 4-bit
+          quantization? Both were listed as secondary references for this
+          project. They would apply to the Transformer of TransUNet and
+          make its comparison with the CNNs less direct, because the CNNs
+          would use plain post-training quantization.
+    \item \textbf{Datasets.} Which datasets should be prioritized for the
+          quantization study? Is grouping the BUSI duplicates acceptable, or
+          should they be removed?
+\end{itemize}
+
+% --------------------------------------------------
+\section{Summary}
+
+Four medical datasets (Kvasir-SEG, BUSI, LiTS liver and tumor, 2018 Data
+Science Bowl) were integrated with documented preprocessing that addresses
+their specific problems: empty masks, duplicated images, patient-level
+leakage, instance masks and redundant color channels. Four architectures
+(Attention U-Net, UNet++, Residual U-Net and TransUNet) were implemented from
+their papers and official code, adapted to binary segmentation and to images
+of any size, and checked against published parameter counts or the official
+outputs. By default, the CNN variants keep the depth and base channels of the
+modern U-Net to remain comparable. The quantization pipeline (simulation,
+ONNX export and TensorRT engines) was extended to all of them; the next step
+is to train the FP32 baselines and run the quantization study.
+
+\end{document}

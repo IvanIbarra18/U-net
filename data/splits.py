@@ -1,16 +1,83 @@
 
 import argparse
+import csv
+import random
+from collections import defaultdict
 from pathlib import Path
 
 import torch
-from sklearn.model_selection import StratifiedKFold
+
+if __package__ in (None, ""):
+    # Allow `python data/splits.py` from the repository root.
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from data.registry import DATASET_NAMES
 
 
 ROOT_DIR = Path(__file__).resolve().parent
-DATASETS_DIR = ROOT_DIR / "datasets"
+DATASETS_DIR = ROOT_DIR.parent / "datasets"
 SPLITS_DIR = ROOT_DIR.parent / "splits"
 
-SUPPORTED_DATASETS = ("Carvana", "ISBI", "ISIC")
+SUPPORTED_DATASETS = DATASET_NAMES
+
+
+def load_split_metadata(dataset_name):
+    """Read optional split groups/strata from datasets/data_<name>/mapping.csv.
+
+    A dataset preparation script can write two columns:
+      split_group    samples sharing a value always land on the same side of
+                     the split (e.g. duplicate images, slices of one patient)
+      split_stratum  the split keeps the proportion of each value (e.g. class)
+    Returns {sample_id: (group, stratum)}, or None when the columns are absent,
+    in which case the original ungrouped random split is used.
+    """
+    mapping = DATASETS_DIR / f"data_{dataset_name}" / "mapping.csv"
+    if not mapping.is_file():
+        return None
+    with mapping.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    if not rows or "split_group" not in rows[0]:
+        return None
+    return {
+        row["sample"]: (row["split_group"], row.get("split_stratum", ""))
+        for row in rows
+    }
+
+
+def grouped_split(sample_ids, metadata, validation, rng):
+    """Split ids into train/val keeping groups whole and strata proportional.
+
+    Per stratum, groups are shuffled and added to validation while they fit in
+    round(validation% of that stratum's samples). A group is assigned to the
+    stratum of its first member.
+    """
+    groups = defaultdict(list)
+    for sample_id in sample_ids:
+        if sample_id not in metadata:
+            raise ValueError(f"{sample_id} is missing from mapping.csv")
+        groups[metadata[sample_id][0]].append(sample_id)
+
+    strata = defaultdict(list)
+    for key in sorted(groups):
+        strata[metadata[groups[key][0]][1]].append(key)
+
+    val_ids = []
+    for stratum in sorted(strata):
+        keys = strata[stratum]
+        rng.shuffle(keys)
+        target = round(sum(len(groups[k]) for k in keys) * validation / 100.0)
+        taken = 0
+        for key in keys:
+            size = len(groups[key])
+            if taken + size <= target:
+                val_ids.extend(groups[key])
+                taken += size
+            if taken == target:
+                break
+
+    val_set = set(val_ids)
+    train_ids = [s for s in sample_ids if s not in val_set]
+    return train_ids, sorted(val_ids)
 
 
 def get_split_indices(base_dataset, dataset_name, split_index, validation, seed):
@@ -21,7 +88,18 @@ def get_split_indices(base_dataset, dataset_name, split_index, validation, seed)
     if n_total == 0:
         raise ValueError("The dataset contains no samples.")
 
-    # Mode 1: preserve the existing seeded random split.
+    # Mode 1a: grouped/stratified random split when mapping.csv defines groups.
+    metadata = load_split_metadata(dataset_name) if split_index is None else None
+    if metadata is not None:
+        if not 0 < validation < 100:
+            raise ValueError("--validation must be greater than 0 and less than 100.")
+        ids = list(base_dataset.ids)
+        train_ids, val_ids = grouped_split(ids, metadata, validation, random.Random(seed))
+        id_to_index = {sample_id: index for index, sample_id in enumerate(ids)}
+        print(f"Split mode: random, grouped and stratified by mapping.csv (seed={seed})")
+        return ([id_to_index[s] for s in train_ids], [id_to_index[s] for s in val_ids])
+
+    # Mode 1b: preserve the existing seeded random split.
     if split_index is None:
         n_val = int(n_total * validation / 100.0)
 
@@ -205,16 +283,22 @@ def generate_splits(dataset_name, n_splits=5, validation=10.0, seed=42):
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Use a fixed RNG to generate five reproducible, independent 90/10 splits.
-    import random
-
     rng = random.Random(seed)
+    metadata = load_split_metadata(dataset_name)
+    if metadata is not None:
+        print("Using split_group/split_stratum from mapping.csv.")
+    stem_to_name = {Path(name).stem: name for name in samples}
 
     for fold in range(n_splits):
-        shuffled = samples.copy()
-        rng.shuffle(shuffled)
-
-        val_samples = shuffled[:n_val]
-        train_samples = shuffled[n_val:]
+        if metadata is not None:
+            train_ids, val_ids = grouped_split(list(stem_to_name), metadata, validation, rng)
+            train_samples = [stem_to_name[s] for s in train_ids]
+            val_samples = [stem_to_name[s] for s in val_ids]
+        else:
+            shuffled = samples.copy()
+            rng.shuffle(shuffled)
+            val_samples = shuffled[:n_val]
+            train_samples = shuffled[n_val:]
 
         train_path = output_dir / f"train_{fold}.txt"
         val_path = output_dir / f"valid_{fold}.txt"
